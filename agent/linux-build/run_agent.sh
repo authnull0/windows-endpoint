@@ -70,6 +70,56 @@ authnull_caller_lines() {
 
 # proxy_source_ip HOST: the address this machine -- the proxy -- uses to reach HOST, which is
 # what the database server sees ProxySQL connect from. Empty when it cannot be worked out.
+# PROXYSQL ADMIN. The admin interface holds every managed database password, so it must never keep
+# the admin:admin it is built with, nor listen beyond this machine. The console puts a generated
+# login in db.env (PROXYSQL_ADMIN_USER / PROXYSQL_ADMIN_PASSWORD), which the agent signs in with;
+# ProxySQL is given the same one, in /etc/proxysql.cnf for a first start and through the admin
+# interface for a running ProxySQL (its saved state outlives the file on a re-install).
+
+# proxysql_admin_secret_ok VALUE: letters, digits, '_' and '-', at least 12 of them, and not the
+# default -- nothing that could become SQL or config syntax.
+proxysql_admin_secret_ok() {
+  local v="$1"
+  [[ "$v" =~ ^[A-Za-z0-9_-]{12,}$ ]] || return 1
+  [ "$v" != "admin" ] || return 1
+}
+
+# proxysql_admin_cnf FILE USER PASSWORD: the admin section of FILE gets this login and admin
+# interfaces on 127.0.0.1 (MySQL 6032, PostgreSQL 6132); comments and every other section are kept.
+# A file without an admin section gets one.
+proxysql_admin_cnf() {
+  local file="$1" user="$2" pass="$3" tmp
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  if grep -qE '^[[:space:]]*admin_variables[[:space:]]*=' "$file"; then
+    awk -v cred="$user:$pass" '
+      /^[[:space:]]*admin_variables[[:space:]]*=/ { inadmin = 1 }
+      inadmin && /^[[:space:]]*(admin_credentials|mysql_ifaces|pgsql_ifaces)[[:space:]]*=/ { next }
+      inadmin && /^[[:space:]]*\{/ && !done {
+        print
+        print "\tadmin_credentials=\"" cred "\""
+        print "\tmysql_ifaces=\"127.0.0.1:6032\""
+        print "\tpgsql_ifaces=\"127.0.0.1:6132\""
+        done = 1; next
+      }
+      inadmin && /^[[:space:]]*\}/ { inadmin = 0 }
+      { print }' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+  else
+    { cat "$file"; printf '\nadmin_variables=\n{\n\tadmin_credentials="%s:%s"\n\tmysql_ifaces="127.0.0.1:6032"\n\tpgsql_ifaces="127.0.0.1:6132"\n}\n' "$user" "$pass"; } > "$tmp" \
+      || { rm -f "$tmp"; return 1; }
+  fi
+  cat "$tmp" > "$file" && rm -f "$tmp"
+}
+
+# proxysql_admin_sql USER PASSWORD: the statements that give a running ProxySQL the same login and
+# interfaces, and keep them across restarts.
+proxysql_admin_sql() {
+  local user="$1" pass="$2"
+  printf "UPDATE global_variables SET variable_value='%s:%s' WHERE variable_name='admin-admin_credentials';\n" "$user" "$pass"
+  printf "UPDATE global_variables SET variable_value='127.0.0.1:6032' WHERE variable_name='admin-mysql_ifaces';\n"
+  printf "UPDATE global_variables SET variable_value='127.0.0.1:6132' WHERE variable_name='admin-pgsql_ifaces';\n"
+  printf "LOAD ADMIN VARIABLES TO RUNTIME;\nSAVE ADMIN VARIABLES TO DISK;\n"
+}
+
 proxy_source_ip() {
   local target="$1" ip=""
   # A name: resolve it first, ip route wants an address.
@@ -663,6 +713,19 @@ pgsql_variables =
 EOL
 fi
 
+# The admin login (see proxysql_admin_cnf): db.env's, never admin:admin, on this machine only.
+if [ -z "${PROXYSQL_ADMIN_USER:-}" ] || [ -z "${PROXYSQL_ADMIN_PASSWORD:-}" ]; then
+    echo -e "${RED}WARNING: db.env has no PROXYSQL_ADMIN_USER / PROXYSQL_ADMIN_PASSWORD (a db.env from an older console). ProxySQL keeps its default admin login, which exposes every managed password to anyone who can reach port 6032: download a fresh db.env from the console and run the installer again.${NC}"
+elif ! [[ "$PROXYSQL_ADMIN_USER" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    print_error "PROXYSQL_ADMIN_USER in db.env must be letters, digits, '_' or '-'."
+elif ! proxysql_admin_secret_ok "$PROXYSQL_ADMIN_PASSWORD"; then
+    print_error "PROXYSQL_ADMIN_PASSWORD in db.env must be at least 12 letters, digits, '_' or '-', and not 'admin'. Download a fresh db.env from the console."
+else
+    print_status "Setting ProxySQL's admin login from db.env, on 127.0.0.1 only..."
+    proxysql_admin_cnf /etc/proxysql.cnf "$PROXYSQL_ADMIN_USER" "$PROXYSQL_ADMIN_PASSWORD" \
+        || print_error "Failed to set the admin login in /etc/proxysql.cnf."
+fi
+
 # Set permissions
 print_status "Setting permissions for /etc/proxysql.cnf..."
 # make install leaves it root-only (0600). systemd runs ProxySQL as proxysql, which then cannot
@@ -702,14 +765,41 @@ else
     exit 1
 fi
 
-# pgsql_variables in the file is ignored when /var/lib/proxysql/proxysql.db already exists (a
-# re-install), so set clear-text auth through the admin interface too. This build closes any
-# connection whose username has no comma -- admin included -- hence "admin,setup".
-print_status "Setting ProxySQL Postgres authentication method to clear text..."
+# The file is ignored when /var/lib/proxysql/proxysql.db already exists (a re-install), so what it
+# sets is applied through the admin interface too. That interface is signed in with whichever login
+# works now: db.env's (a fresh install, from the file; or an earlier run of this) or the build's
+# default. Some builds close a connection whose username has no comma, hence the ",setup" forms.
+# The password goes in MYSQL_PWD, not on the command line where `ps` shows it.
 sleep 3
-mysql -u 'admin,setup' -padmin -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -e \
-    "UPDATE global_variables SET variable_value='1' WHERE variable_name='pgsql-authentication_method'; LOAD PGSQL VARIABLES TO RUNTIME; SAVE PGSQL VARIABLES TO DISK;" \
+admin_user="" admin_pass=""
+for cand in "${PROXYSQL_ADMIN_USER:-}:${PROXYSQL_ADMIN_PASSWORD:-}" "${PROXYSQL_ADMIN_USER:-},setup:${PROXYSQL_ADMIN_PASSWORD:-}" \
+            "admin,setup:admin" "admin:admin"; do
+    u="${cand%%:*}" p="${cand#*:}"
+    [ -n "$u" ] && [ -n "$p" ] && [ "$u" != ",setup" ] || continue
+    if MYSQL_PWD="$p" mysql -u "$u" -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N -e "SELECT 1" >/dev/null 2>&1; then
+        admin_user="$u" admin_pass="$p"; break
+    fi
+done
+[ -n "$admin_user" ] || print_error "Could not sign in to ProxySQL's admin interface with db.env's login or the default."
+proxysql_admin() { MYSQL_PWD="$admin_pass" mysql -u "$admin_user" -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N "$@"; }
+
+print_status "Setting ProxySQL Postgres authentication method to clear text..."
+proxysql_admin -e "UPDATE global_variables SET variable_value='1' WHERE variable_name='pgsql-authentication_method'; LOAD PGSQL VARIABLES TO RUNTIME; SAVE PGSQL VARIABLES TO DISK;" \
     || print_error "Failed to set pgsql-authentication_method on ProxySQL."
+
+if [ -n "${PROXYSQL_ADMIN_USER:-}" ] && proxysql_admin_secret_ok "${PROXYSQL_ADMIN_PASSWORD:-}"; then
+    print_status "Applying ProxySQL's admin login and 127.0.0.1-only admin interfaces..."
+    proxysql_admin_sql "$PROXYSQL_ADMIN_USER" "$PROXYSQL_ADMIN_PASSWORD" | proxysql_admin \
+        || print_error "Failed to apply the admin login to ProxySQL."
+    sleep 2
+    MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" mysql -u "$PROXYSQL_ADMIN_USER" -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N -e "SELECT 1" >/dev/null 2>&1 \
+        || print_error "ProxySQL does not accept db.env's admin login after applying it."
+    if MYSQL_PWD=admin mysql -u admin -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N -e "SELECT 1" >/dev/null 2>&1; then
+        print_error "ProxySQL still accepts admin:admin."
+    fi
+    print_status "ProxySQL admin: db.env's login, on 127.0.0.1 only; admin:admin refused."
+fi
+unset admin_pass
 # # Restart db agent once again to ensure connectivity to proxysql
 # print_status "Restarting db-agent service to ensure connectivity to ProxySQL..."
 # systemctl restart db-agent || print_error "Failed to restart db-agent service."
