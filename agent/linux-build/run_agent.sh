@@ -131,27 +131,158 @@ proxy_source_ip() {
   printf '%s' "$ip"
 }
 
-# print_hba_guidance HOST USER: what the database server's pg_hba.conf needs so that only this
-# proxy can log in as the roles AuthNull manages (DB-MFA-HARDENING S1), and the grants that let
-# the agent (USER) check it every sync. The agent puts every managed role in authnull_managed.
+# normalize_db_type INPUT: the target's engine as data-source.yaml writes it -- postgres or mysql,
+# from the spellings database-agent accepts (engine.go); blank is postgres. Fails on anything else.
+normalize_db_type() {
+  local t
+  t="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | xargs)"
+  case "$t" in
+    ""|postgres|postgresql|pg) echo postgres ;;
+    mysql|mariadb) echo mysql ;;
+    *) return 1 ;;
+  esac
+}
+
+# default_db_port TYPE
+default_db_port() {
+  case "$1" in
+    mysql) echo 3306 ;;
+    *) echo 5432 ;;
+  esac
+}
+
+# print_hba_guidance HOST USER: what a PostgreSQL server needs. pg_hba.conf: the agent (USER) may log
+# in from this machine, and only this proxy may log in as the roles AuthNull manages
+# (DB-MFA-HARDENING S1; the agent puts every managed role in authnull_managed). Then the role and
+# grants the agent needs, including those that let it check pg_hba every sync.
 print_hba_guidance() {
-  local host="$1" user="$2" proxy mask="/32"
+  local host="$1" user="$2" proxy mask="/32" addr
   proxy="$(proxy_source_ip "$host")"
   [[ "$proxy" == *:* ]] && mask="/128"
+  addr="${proxy:-<proxy IP>}${proxy:+$mask}"
   echo
   echo "On the database server ($host), put these lines at the TOP of pg_hba.conf (first match wins),"
   echo "then reload Postgres (SELECT pg_reload_conf();). Without them, anyone who reaches the database"
   echo "directly can try to log in as a managed role and skip MFA:"
   echo
-  echo "    host  all  +authnull_managed  ${proxy:-<proxy IP>}${proxy:+$mask}  scram-sha-256"
+  echo "    host  all  $user  $addr  scram-sha-256"
+  echo "    host  all  +authnull_managed  $addr  scram-sha-256"
   echo "    host  all  +authnull_managed  0.0.0.0/0  reject"
   echo "    host  all  +authnull_managed  ::/0  reject"
   echo
-  echo "So the agent can check this every sync and report it in the console, run as a superuser:"
+  echo "The agent's role, as a superuser (skip the CREATE if it exists):"
+  echo
+  echo "    CREATE ROLE \"$user\" LOGIN CREATEROLE PASSWORD '<the password you entered>';"
+  echo "    -- PostgreSQL 16 and later: CREATEROLE alone no longer lets it hand out existing roles."
+  echo "    -- For each role your policies or apps use (e.g. a read-only or an app role):"
+  echo "    GRANT <role> TO \"$user\" WITH ADMIN OPTION;"
+  echo
+  echo "In each database whose access the console manages, for each schema (here public):"
+  echo
+  echo "    GRANT ALL ON ALL TABLES IN SCHEMA public TO \"$user\" WITH GRANT OPTION;"
+  echo "    GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"$user\" WITH GRANT OPTION;"
+  echo "    ALTER DEFAULT PRIVILEGES FOR ROLE <table owner> IN SCHEMA public"
+  echo "      GRANT ALL ON TABLES TO \"$user\" WITH GRANT OPTION;"
+  echo
+  echo "So the agent can check pg_hba every sync and report it in the console, run these in the"
+  echo "postgres database and in each managed database:"
   echo
   echo "    GRANT SELECT ON pg_hba_file_rules TO \"$user\";"
   echo "    GRANT EXECUTE ON FUNCTION pg_hba_file_rules() TO \"$user\";"
   echo
+}
+
+# print_mysql_guidance HOST USER: the MySQL account the agent (USER) logs in as, at this machine's
+# address, with the grants database-agent documents (README, MySQL targets).
+print_mysql_guidance() {
+  local host="$1" user="$2" agent acct
+  agent="$(proxy_source_ip "$host")"
+  acct="'$user'@'${agent:-<agent IP>}'"
+  echo
+  echo "On the MySQL server ($host), as an administrator (skip the CREATE if the account exists):"
+  echo
+  echo "    CREATE USER $acct IDENTIFIED BY '<the password you entered>';"
+  echo "    GRANT CREATE USER, PROCESS, CONNECTION_ADMIN ON *.* TO $acct;"
+  echo "    GRANT SELECT ON mysql.* TO $acct;"
+  echo "    -- for each database whose access the console manages:"
+  echo "    GRANT ALL ON \`<database>\`.* TO $acct WITH GRANT OPTION;"
+  echo
+  echo "The agent keeps AuthNull's own accounts to this machine's address. Accounts your people use"
+  echo "today at '%' can still log in directly; move them to this address once logins go through AuthNull."
+  echo
+}
+
+# print_db_guidance TYPE HOST USER
+print_db_guidance() {
+  case "$1" in
+    mysql) print_mysql_guidance "$2" "$3" ;;
+    *) print_hba_guidance "$2" "$3" ;;
+  esac
+}
+
+# db_entry_edit FILE HOST TYPE MODE: finds the data-source.yaml entry with this host and type (an
+# entry without a type is postgres). MODE check: exit 0 if there is one. MODE remove: print the file
+# without it. One server can run both engines, so the host alone does not name an entry.
+db_entry_edit() {
+  awk -v want_host="$2" -v want_type="$3" -v mode="$4" '
+    function flush(   t, m, i) {
+      if (n == 0) return
+      t = etype
+      if (t == "" || t == "pg" || t == "postgresql") t = "postgres"
+      if (t == "mariadb") t = "mysql"
+      m = (ehost == want_host && t == want_type)
+      if (m) found = 1
+      if (!(m && mode == "remove")) for (i = 1; i <= n; i++) out[++o] = buf[i]
+      n = 0; ehost = ""; etype = ""
+    }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*- host:/ {
+      flush(); inent = 1
+      v = $0; sub(/^[[:space:]]*- host:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
+      ehost = v; buf[++n] = $0; next
+    }
+    inent && /^[[:space:]]+[A-Za-z_]+:/ {
+      if ($0 ~ /^[[:space:]]+type:/) {
+        v = $0; sub(/^[[:space:]]+type:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); etype = tolower(v)
+      }
+      buf[++n] = $0; next
+    }
+    { flush(); inent = 0; out[++o] = $0 }
+    END {
+      flush()
+      if (mode == "remove") for (i = 1; i <= o; i++) print out[i]
+      exit(found ? 0 : 1)
+    }' "$1"
+}
+
+# db_entry_exists FILE HOST TYPE
+db_entry_exists() {
+  db_entry_edit "$1" "$2" "$3" check
+}
+
+# remove_db_entry FILE HOST TYPE: removes that entry, keeping a .bak; fails if there is none.
+remove_db_entry() {
+  local file="$1" tmp
+  tmp="$(mktemp "$file.XXXXXX")" || return 1
+  if db_entry_edit "$file" "$2" "$3" remove > "$tmp"; then
+    cp -p "$file" "$file.bak" && cat "$tmp" > "$file"
+    rm -f "$tmp"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# ask_db_type: prompts until the answer is a type normalize_db_type knows; sets db_type.
+ask_db_type() {
+  local answer
+  while true; do
+    read -rp "Database type, postgres or mysql [postgres]: " answer
+    if db_type="$(normalize_db_type "$answer")"; then
+      return 0
+    fi
+    echo "Unknown type '$answer': enter postgres or mysql."
+  done
 }
 
 # Function to print error and exit
@@ -202,19 +333,23 @@ if [ ! -f "$DATA_SOURCE_FILE" ]; then
 fi
 
 # DB type
-db_type="postgres"
-db_type="$(echo "$db_type" | xargs)"
+ask_db_type
 
 # Host
 read -rp "Enter host: " host
 host="$(echo "$host" | xargs)"
+if db_entry_exists "$DATA_SOURCE_FILE" "$host" "$db_type"; then
+  echo "A $db_type database on $host is already configured; use modify to change it."
+  exit 1
+fi
 
 # Port (default by type)
-db_port="5432"
+read -rp "Enter port [$(default_db_port "$db_type")]: " db_port
 db_port="$(echo "$db_port" | xargs)"
+db_port="${db_port:-$(default_db_port "$db_type")}"
 
 # Username
-read -rp "Enter username: " username
+read -rp "Enter username (the agent's login, e.g. authnull_agent): " username
 username="$(echo "$username" | xargs)"
 
 # Password (hidden)
@@ -238,45 +373,45 @@ cat <<EOF >> "$DATA_SOURCE_FILE"
     username: $username
     password: ENC($encrypted_password)
 EOF
-echo "Database '$host' added successfully"
+echo "Database '$host' ($db_type) added successfully"
 # Remove Windows-style line endings if present
 sed -i 's/\r$//' "$DATA_SOURCE_FILE"
-print_hba_guidance "$host" "$username"
+print_db_guidance "$db_type" "$host" "$username"
 }
 delete_database() {
 echo -e "${GREEN}=> Deleting database configuration...${NC}${NORMAL}"
+ask_db_type
 # Host
 read -rp "Enter host: " host
 host="$(echo "$host" | xargs)"
-# Verify entry exists
-grep -n "^[[:space:]]*- host: $host$" "$DATA_SOURCE_FILE" || {
-  echo "Database not found"
+if ! remove_db_entry "$DATA_SOURCE_FILE" "$host" "$db_type"; then
+  echo "Database not found: $db_type on $host"
   exit 1
-}
-host="$(echo "$host" | xargs)"
-# Remove entry from YAML
-sed -i.bak "/host: $host/,+4d" "$DATA_SOURCE_FILE"
-echo "Database with host '$host' deleted successfully"
+fi
+echo "Database with host '$host' ($db_type) deleted successfully"
 }
 
 modify_database() {
 echo -e "${GREEN}=> Modifying database configuration...${NC}${NORMAL}"
+ask_db_type
 # Host
 read -rp "Enter host of the database to modify: " host
 host="$(echo "$host" | xargs)"
 # Verify entry exists
-grep -n "^[[:space:]]*- host: $host$" "$DATA_SOURCE_FILE" || {
-  echo "Database not found"
+if ! db_entry_exists "$DATA_SOURCE_FILE" "$host" "$db_type"; then
+  echo "Database not found: $db_type on $host"
   exit 1
-}
+fi
 
 # New Host
-read -rp "Enter new host: " new_host
+read -rp "Enter new host [$host]: " new_host
 new_host="$(echo "$new_host" | xargs)"
-port="5432"
-db_type="postgres"
+new_host="${new_host:-$host}"
+read -rp "Enter new port [$(default_db_port "$db_type")]: " port
+port="$(echo "$port" | xargs)"
+port="${port:-$(default_db_port "$db_type")}"
 # New Username
-read -rp "Enter new username: " new_username        
+read -rp "Enter new username: " new_username
 new_username="$(echo "$new_username" | xargs)"
 # New Password (hidden)
 read -rsp "Enter new password: " new_password
@@ -288,19 +423,17 @@ if [ "$new_password" != "$confirm_password" ]; then
   exit 1
 fi
 encrypted_password=$(encrypt_password "$new_password")
-# Modify entry in YAML
-sed -i.bak "
-/^[[:space:]]*- host: $host$/{
-  s|^\([[:space:]]*\)- host: .*|\1- host: $new_host|
-  n; s|^\([[:space:]]*\)type: .*|\1type: $db_type|
-  n; s|^\([[:space:]]*\)port: .*|\1port: $port|
-  n; s|^\([[:space:]]*\)username: .*|\1username: $new_username|
-  n; s|^\([[:space:]]*\)password: .*|\1password: ENC($encrypted_password)|
-}
-" "$DATA_SOURCE_FILE"
+# Replace the entry: remove it, then append the new one.
+remove_db_entry "$DATA_SOURCE_FILE" "$host" "$db_type" || { echo "Could not update $DATA_SOURCE_FILE"; exit 1; }
+cat <<EOF >> "$DATA_SOURCE_FILE"
+  - host: $new_host
+    type: $db_type
+    port: $port
+    username: $new_username
+    password: ENC($encrypted_password)
+EOF
 
-
-echo "Database with host '$host' modified successfully"
+echo "Database with host '$host' ($db_type) modified successfully"
 }
 
 
@@ -393,7 +526,12 @@ echo -e "${GREEN}=> Service file setup completed.${NC}${NORMAL}"
 echo " Do you want to input database configurations now? (Y/y to proceed, N/n to skip):"
 read -r db_input
 if [[ "$db_input" == "Y" || "$db_input" == "y" ]]; then
-    add_database
+    # One agent serves any number of servers, PostgreSQL and MySQL alike.
+    while true; do
+        add_database
+        read -rp "Add another database (another server, or the other engine on the same one)? (y/N): " more
+        [[ "$more" == "Y" || "$more" == "y" ]] || break
+    done
 else
     echo "Skipping database configuration input."
 fi
