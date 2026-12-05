@@ -33,4 +33,13 @@ key="$(sed -n 's/^KEY=//p' "$work/db.env")"
 back="$(printf '%s\n' "$enc" | openssl enc -d -aes-256-cbc -a -A -pbkdf2 -iter 100000 -pass pass:"$key" 2>/dev/null)"
 [ "$back" = "$long" ] || fail "does not decrypt back to the password"
 
+# 3. The agent is started before ProxySQL exists (it then retries ProxySQL for minutes): the install
+#    restarts it once ProxySQL is running, before reporting success.
+inst="$(awk '/^if \[ "\$ACTION" = "install" \]; then/,/^elif \[ "\$ACTION" = "add" \]/' "$script" | sed 's/^[[:space:]]*#.*$//')"
+pstart="$(grep -n 'systemctl restart proxysql' <<<"$inst" | tail -1 | cut -d: -f1)"
+restart="$(grep -n 'systemctl restart db-agent' <<<"$inst" | tail -1 | cut -d: -f1)"
+done_line="$(grep -n 'Installation and Setup completed successfully' <<<"$inst" | tail -1 | cut -d: -f1)"
+[ -n "$pstart" ] && [ -n "$restart" ] && [ -n "$done_line" ] && [ "$restart" -gt "$pstart" ] && [ "$restart" -lt "$done_line" ] \
+  || fail "no agent restart after ProxySQL starts (proxysql start: ${pstart:-none}, restart: ${restart:-none}, done: ${done_line:-none})"
+
 [ "$fails" -eq 0 ] && echo "install_basics_test: all passed" || { echo "$fails failure(s)"; exit 1; }

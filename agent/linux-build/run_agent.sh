@@ -961,7 +961,13 @@ elif
 else
     echo "Invalid input. Skipping ProxySQL installation."
 fi 
-# print_status "All services are up and running."
+# The agent was started before ProxySQL existed and keeps retrying it; restart it now that ProxySQL
+# runs, so it registers the databases at once instead of logging connection errors for minutes.
+print_status "Restarting the agent now that ProxySQL is running..."
+systemctl restart db-agent || echo -e "${RED}WARNING: could not restart db-agent: sudo systemctl restart db-agent${NC}"
+sleep 2
+systemctl is-active --quiet db-agent \
+    || echo -e "${RED}WARNING: db-agent is not running. See: tail -n 50 /var/log/authnull-db-agent.log${NC}"
 print_status "Database Agent Installation and Setup completed successfully."
 
 elif [ "$ACTION" = "add" ]; then
