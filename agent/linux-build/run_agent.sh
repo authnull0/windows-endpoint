@@ -15,8 +15,10 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 RED='\033[0;31m'
 NC='\033[0m'
-BOLD=$(tput bold)
-NORMAL=$(tput sgr0)
+# Bold only on a terminal: without one (TERM unset -- a pipe, cloud-init, automation) tput fails,
+# and under set -e that ended the install on this line.
+BOLD=$(tput bold 2>/dev/null || true)
+NORMAL=$(tput sgr0 2>/dev/null || true)
 
 # Working directory
 dir="/opt/authnull-db-agent"
@@ -317,7 +319,10 @@ if [ -z "$KEY" ] ; then
     exit 1
 fi
 
-  echo -n "$1" | openssl enc -aes-256-cbc -a -salt \
+  # -A: one line. Without it base64 wraps at 64 columns, so a password of 30-odd characters or
+  # more made an ENC(...) value over two lines and data-source.yaml unreadable. The agent decrypts
+  # with -a -A too (database-agent utils/http.go).
+  echo -n "$1" | openssl enc -aes-256-cbc -a -A -salt \
     -pbkdf2 -iter 100000 \
     -pass pass:"$KEY"
 }
@@ -376,6 +381,8 @@ EOF
 echo "Database '$host' ($db_type) added successfully"
 # Remove Windows-style line endings if present
 sed -i 's/\r$//' "$DATA_SOURCE_FILE"
+# The encrypted passwords: root only, like db.env.
+chmod 600 "$DATA_SOURCE_FILE"
 print_db_guidance "$db_type" "$host" "$username"
 }
 delete_database() {
@@ -433,6 +440,7 @@ cat <<EOF >> "$DATA_SOURCE_FILE"
     password: ENC($encrypted_password)
 EOF
 
+chmod 600 "$DATA_SOURCE_FILE"
 echo "Database with host '$host' ($db_type) modified successfully"
 }
 
@@ -953,7 +961,13 @@ elif
 else
     echo "Invalid input. Skipping ProxySQL installation."
 fi 
-# print_status "All services are up and running."
+# The agent was started before ProxySQL existed and keeps retrying it; restart it now that ProxySQL
+# runs, so it registers the databases at once instead of logging connection errors for minutes.
+print_status "Restarting the agent now that ProxySQL is running..."
+systemctl restart db-agent || echo -e "${RED}WARNING: could not restart db-agent: sudo systemctl restart db-agent${NC}"
+sleep 2
+systemctl is-active --quiet db-agent \
+    || echo -e "${RED}WARNING: db-agent is not running. See: tail -n 50 /var/log/authnull-db-agent.log${NC}"
 print_status "Database Agent Installation and Setup completed successfully."
 
 elif [ "$ACTION" = "add" ]; then
