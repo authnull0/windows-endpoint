@@ -38,7 +38,9 @@ back="$(printf '%s\n' "$enc" | openssl enc -d -aes-256-cbc -a -A -pbkdf2 -iter 1
 inst="$(awk '/^if \[ "\$ACTION" = "install" \]; then/,/^elif \[ "\$ACTION" = "add" \]/' "$script" | sed 's/^[[:space:]]*#.*$//')"
 pstart="$(grep -n 'systemctl restart proxysql' <<<"$inst" | tail -1 | cut -d: -f1)"
 restart="$(grep -n 'systemctl restart db-agent' <<<"$inst" | tail -1 | cut -d: -f1)"
-done_line="$(grep -n 'Installation and Setup completed successfully' <<<"$inst" | tail -1 | cut -d: -f1)"
+# The end of the install is finish_install, which reports success only when both services run
+# (install_honesty_test.sh).
+done_line="$(grep -n 'finish_install ' <<<"$inst" | tail -1 | cut -d: -f1)"
 [ -n "$pstart" ] && [ -n "$restart" ] && [ -n "$done_line" ] && [ "$restart" -gt "$pstart" ] && [ "$restart" -lt "$done_line" ] \
   || fail "no agent restart after ProxySQL starts (proxysql start: ${pstart:-none}, restart: ${restart:-none}, done: ${done_line:-none})"
 
