@@ -1,7 +1,8 @@
 #!/bin/bash
 
-# Exit on any error
+# Exit on any error -- and say where: a silent stop half-way left installs looking finished.
 set -e
+trap 'echo -e "\033[0;31mERROR: the installer stopped at line $LINENO (exit $?). Fix the cause and run it again.\033[0m" >&2' ERR
 ACTION="$1" # add or delete or modify
 
 if [ -z "$ACTION" ]; then
@@ -28,6 +29,84 @@ service_src="$dir/$service_name"
 service_dst="/etc/systemd/system/$service_name"
 env_file="$dir/db.env"
 DATA_SOURCE_FILE="data-source.yaml"
+
+# answer_yes ANSWER DEFAULT: whether a yes/no answer is yes -- y or yes in any case; Enter takes
+# DEFAULT (yes or no). "yes" used to skip ProxySQL silently, because only Y and y counted.
+answer_yes() {
+  local a
+  a="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | xargs)"
+  case "$a" in
+    "") [ "$2" = "yes" ] ;;
+    y|yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# has_databases FILE: whether data-source.yaml lists at least one database. The agent crash-loops
+# without one, so it is not started until one is added.
+has_databases() {
+  [ -f "$1" ] && grep -qE '^[[:space:]]*-[[:space:]]*host:' "$1"
+}
+
+# proxysql_pgsql_settings_sql: the Postgres settings a running ProxySQL needs, for its admin interface.
+#   - authentication_method 1 (clear text): the AuthNull check runs only on that path.
+#   - monitor off: its health check logs in as `monitor`, a login no customer server has, and marks
+#     the database offline within ~30 s -- every connection then fails.
+proxysql_pgsql_settings_sql() {
+  printf "UPDATE global_variables SET variable_value='1' WHERE variable_name='pgsql-authentication_method';\n"
+  printf "UPDATE global_variables SET variable_value='false' WHERE variable_name='pgsql-monitor_enabled';\n"
+  printf "LOAD PGSQL VARIABLES TO RUNTIME;\nSAVE PGSQL VARIABLES TO DISK;\n"
+}
+
+# finish_install HAS_DATABASES PROXYSQL_INSTALLED: the end of an install says what is true. Success
+# only when what should run is running; otherwise what is wrong and what to do, exit 1. With no
+# database yet the agent is not running by design: say how to add one.
+finish_install() {
+  local bad=0
+  if [ "$1" = "yes" ]; then
+    if ! systemctl is-active --quiet db-agent; then
+      echo -e "${RED}ERROR: db-agent is not running. See: sudo tail -n 50 /var/log/authnull-db-agent.log${NC}"
+      bad=1
+    fi
+  else
+    echo -e "${YELLOW}No database configured: the agent is installed but not started. Add one with: sudo ./run_agent.sh add${NC}"
+  fi
+  if [ "$2" = "yes" ]; then
+    if ! systemctl is-active --quiet proxysql; then
+      echo -e "${RED}ERROR: proxysql is not running. See: sudo journalctl -u proxysql -n 50${NC}"
+      bad=1
+    fi
+  else
+    echo -e "${YELLOW}ProxySQL NOT installed: database logins do not go through AuthNull until it is. Run the installer again and press Enter at the ProxySQL question.${NC}"
+  fi
+  if [ $bad -ne 0 ]; then
+    echo -e "${RED}The installation did NOT complete.${NC}"
+    return 1
+  fi
+  if [ "$1" = "yes" ] && [ "$2" = "yes" ]; then
+    print_status "Database Agent Installation and Setup completed successfully."
+  else
+    print_status "Installation finished with the steps above still to do."
+  fi
+}
+
+# restart_agent_checked: restart the agent after a change and say whether it is really running --
+# "restarted successfully" used to be printed after it had died. With no database left (delete), it
+# is stopped instead: it would only crash-loop.
+restart_agent_checked() {
+  if ! has_databases "$dir/$DATA_SOURCE_FILE"; then
+    sudo systemctl stop db-agent 2>/dev/null || true
+    echo -e "${YELLOW}=> No database left: the agent is stopped. Add one with: sudo ./run_agent.sh add${NC}"
+    return 0
+  fi
+  sudo systemctl restart db-agent || print_error "Failed to restart db-agent service."
+  sleep 3
+  if systemctl is-active --quiet db-agent; then
+    echo -e "${GREEN}=> Agent service restarted and running.${NC}${NORMAL}"
+  else
+    print_error "db-agent is not running after the restart. See: sudo tail -n 50 /var/log/authnull-db-agent.log"
+  fi
+}
 
 # Function to print status
 print_status() {
@@ -172,12 +251,18 @@ print_hba_guidance() {
   echo "    host  all  +authnull_managed  0.0.0.0/0  reject"
   echo "    host  all  +authnull_managed  ::/0  reject"
   echo
-  echo "The agent's role, as a superuser (skip the CREATE if it exists):"
+  echo "The agent's own login: a dedicated role, NOT a superuser. Create it as a superuser (for example"
+  echo "postgres), before running this installer; skip the CREATE if it exists. AuthNull never rotates or"
+  echo "reveals it. Keep your superusers as break-glass accounts outside AuthNull, and never put a"
+  echo "superuser in a policy: superusers bypass the grants AuthNull sets."
   echo
   echo "    CREATE ROLE \"$user\" LOGIN CREATEROLE PASSWORD '<the password you entered>';"
   echo "    -- PostgreSQL 16 and later: CREATEROLE alone no longer lets it hand out existing roles."
   echo "    -- For each role your policies or apps use (e.g. a read-only or an app role):"
   echo "    GRANT <role> TO \"$user\" WITH ADMIN OPTION;"
+  echo "    -- And only if these already exist (an earlier install, or created by hand) -- otherwise"
+  echo "    -- policies are not enforced in the database:"
+  echo "    GRANT authnull_managed, authnull_backend_roles TO \"$user\" WITH ADMIN OPTION;"
   echo
   echo "In each database whose access the console manages, for each schema (here public):"
   echo
@@ -531,24 +616,31 @@ else
     fi
 fi
 echo -e "${GREEN}=> Service file setup completed.${NC}${NORMAL}"
-echo " Do you want to input database configurations now? (Y/y to proceed, N/n to skip):"
+echo " Do you want to input database configurations now? (Enter or y to proceed, n to skip):"
 read -r db_input
-if [[ "$db_input" == "Y" || "$db_input" == "y" ]]; then
+if answer_yes "$db_input" yes; then
     # One agent serves any number of servers, PostgreSQL and MySQL alike.
     while true; do
         add_database
         read -rp "Add another database (another server, or the other engine on the same one)? (y/N): " more
-        [[ "$more" == "Y" || "$more" == "y" ]] || break
+        answer_yes "$more" no || break
     done
 else
     echo "Skipping database configuration input."
 fi
 
-# Enable systemd service for the agent
-echo -e "${GREEN}=> Enabling and starting the agent service...${NC}${NORMAL}"
+# Enable systemd service for the agent. With no database it would only crash-loop: enable it, and
+# start it once one is added (run_agent.sh add).
 sudo systemctl daemon-reload
-sudo systemctl start db-agent
 sudo systemctl enable db-agent
+if has_databases "$dir/$DATA_SOURCE_FILE"; then
+    have_dbs=yes
+    echo -e "${GREEN}=> Starting the agent service...${NC}${NORMAL}"
+    sudo systemctl start db-agent
+else
+    have_dbs=no
+    echo -e "${YELLOW}=> No database configured: the agent is not started. Add one later with: sudo ./run_agent.sh add${NC}"
+fi
 
 # # Verify if the agent service is running
 # if agent_status "$service_binary"; then
@@ -561,9 +653,12 @@ cd -
 
 # BEGIN PROXYSQL INSTALLATION
 echo -e "${GREEN}=> Starting ProxySQL Installation...${NC}${NORMAL}"
-echo "Press Enter( type Y/y) to proceed with ProxySQL installation or N/n to skip if the installation is already done:"
+echo "Install ProxySQL now? It is how database logins reach AuthNull; it is built from source (15-40 min)."
+echo "Press Enter (or y) to install, n to skip only if this machine already has it:"
 read -r user_input
-if [[ "$user_input" == "Y" || "$user_input" == "y" || -z "$user_input" ]]; then
+proxysql_done=no
+if answer_yes "$user_input" yes; then
+proxysql_done=yes
 # Update package list
 # print_status "Updating package list..."
 # apt-get update -y || print_error "Failed to update package list."
@@ -615,8 +710,7 @@ PACKAGES=(
   nlohmann-json3-dev
   default-libmysqlclient-dev
   mysql-client-core-8.0
-  postgresql
-  postgresql-contrib
+  postgresql-client
 )
 
 MISSING_PKGS=()
@@ -855,6 +949,7 @@ cat >> /etc/proxysql.cnf << EOL
 pgsql_variables =
 {
     authentication_method = 1
+    monitor_enabled = false
 }
 EOL
 fi
@@ -929,9 +1024,9 @@ done
 [ -n "$admin_user" ] || print_error "Could not sign in to ProxySQL's admin interface with db.env's login or the default."
 proxysql_admin() { MYSQL_PWD="$admin_pass" mysql -u "$admin_user" -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N "$@"; }
 
-print_status "Setting ProxySQL Postgres authentication method to clear text..."
-proxysql_admin -e "UPDATE global_variables SET variable_value='1' WHERE variable_name='pgsql-authentication_method'; LOAD PGSQL VARIABLES TO RUNTIME; SAVE PGSQL VARIABLES TO DISK;" \
-    || print_error "Failed to set pgsql-authentication_method on ProxySQL."
+print_status "Setting ProxySQL's Postgres authentication to clear text, and its health check off..."
+proxysql_pgsql_settings_sql | proxysql_admin \
+    || print_error "Failed to apply the Postgres settings to ProxySQL."
 
 if [ -n "${PROXYSQL_ADMIN_USER:-}" ] && proxysql_admin_secret_ok "${PROXYSQL_ADMIN_PASSWORD:-}"; then
     print_status "Applying ProxySQL's admin login and 127.0.0.1-only admin interfaces..."
@@ -955,20 +1050,18 @@ unset admin_pass
 #     print_error "ERROR: db-agent service failed to start after ProxySQL installation."
 #     exit 1
 # fi
-elif 
-[[ "$user_input" == "N" || "$user_input" == "n" ]]; then
-    echo "Skipping ProxySQL installation as per user request."
 else
-    echo "Invalid input. Skipping ProxySQL installation."
-fi 
+    echo -e "${YELLOW}Skipping ProxySQL: answered '$user_input'.${NC}"
+    systemctl is-active --quiet proxysql && proxysql_done=yes
+fi
 # The agent was started before ProxySQL existed and keeps retrying it; restart it now that ProxySQL
 # runs, so it registers the databases at once instead of logging connection errors for minutes.
-print_status "Restarting the agent now that ProxySQL is running..."
-systemctl restart db-agent || echo -e "${RED}WARNING: could not restart db-agent: sudo systemctl restart db-agent${NC}"
-sleep 2
-systemctl is-active --quiet db-agent \
-    || echo -e "${RED}WARNING: db-agent is not running. See: tail -n 50 /var/log/authnull-db-agent.log${NC}"
-print_status "Database Agent Installation and Setup completed successfully."
+if [ "$have_dbs" = "yes" ]; then
+    print_status "Restarting the agent now that ProxySQL is running..."
+    systemctl restart db-agent || true
+    sleep 3
+fi
+finish_install "$have_dbs" "$proxysql_done" || exit 1
 
 elif [ "$ACTION" = "add" ]; then
     if [ ! -d "$dir" ]; then
@@ -981,8 +1074,7 @@ elif [ "$ACTION" = "add" ]; then
     add_database
     # Restart agent to apply changes
     echo -e "${GREEN}=> Restarting agent service to apply new configuration...${NC}${NORMAL}"
-    sudo systemctl restart db-agent || print_error "Failed to restart db-agent service."
-    echo -e "${GREEN}=> Agent service restarted successfully.${NC}${NORMAL}"
+    restart_agent_checked
 
 elif [ "$ACTION" = "delete" ]; then
     if [ ! -d "$dir" ]; then
@@ -995,8 +1087,7 @@ elif [ "$ACTION" = "delete" ]; then
     delete_database
     # Restart agent to apply changes
     echo -e "${GREEN}=> Restarting agent service to apply changes...${NC}${NORMAL}"
-    sudo systemctl restart db-agent || print_error "Failed to restart db-agent service."
-    echo -e "${GREEN}=> Agent service restarted successfully.${NC}${NORMAL}"
+    restart_agent_checked
 
 elif [ "$ACTION" = "modify" ]; then
     if [ ! -d "$dir" ]; then
@@ -1009,8 +1100,7 @@ elif [ "$ACTION" = "modify" ]; then
     modify_database
     # Restart agent to apply changes
     echo -e "${GREEN}=> Restarting agent service to apply changes...${NC}${NORMAL}"
-    sudo systemctl restart db-agent || print_error "Failed to restart db-agent service."
-    echo -e "${GREEN}=> Agent service restarted successfully.${NC}${NORMAL}"
+    restart_agent_checked
 
 elif [ "$ACTION" = "update" ]; then
     echo -e "${GREEN}=> Starting Database Agent Update...${NC}${NORMAL}"
