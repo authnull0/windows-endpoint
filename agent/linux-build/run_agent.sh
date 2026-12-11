@@ -58,6 +58,108 @@ proxysql_pgsql_settings_sql() {
   printf "LOAD PGSQL VARIABLES TO RUNTIME;\nSAVE PGSQL VARIABLES TO DISK;\n"
 }
 
+# MYSQL SERVER VERSION. ProxySQL answers MySQL clients itself and announces the version in
+# mysql-server_version -- 5.5.30 unless told otherwise. Java clients (DBeaver, anything on
+# Connector/J) believe it and read query_cache_size, which MySQL 8 removed: the connection fails
+# with "Unknown system variable 'query_cache_size'". So ProxySQL announces the version of the
+# MySQL server behind it, read from that server's greeting (no login needed).
+
+# mysql_targets FILE: "host port" for each mysql entry of data-source.yaml, port blank if unset.
+mysql_targets() {
+  [ -f "$1" ] || return 0
+  awk '
+    /^[[:space:]]*-[[:space:]]*host:/ { if (t == "mysql") print h, p; h = $NF; t = ""; p = "" }
+    /^[[:space:]]*type:/ { t = $2 }
+    /^[[:space:]]*port:/ { p = $2 }
+    END { if (t == "mysql") print h, p }' "$1"
+}
+
+# mysql_handshake_version HOST PORT: the version a MySQL server announces when a client connects:
+# after the 4-byte packet header and the protocol byte, up to the first NUL. Only the first 48
+# bytes are read -- every greeting is longer, and the server sends nothing more until the client
+# answers. Empty when it cannot be read or does not look like a version.
+mysql_handshake_version() {
+  local v
+  v="$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1" && head -c 48 <&3' "$1" "$2" 2>/dev/null \
+        | tail -c +6 | tr '\0' '\n' | head -n 1)"
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+_-]*$ ]] && printf '%s' "$v"
+  return 0
+}
+
+# proxysql_cnf_mysql_version FILE VERSION: server_version in FILE's mysql_variables section, for a
+# first start; a running ProxySQL is told through its admin interface. Everything else is kept.
+proxysql_cnf_mysql_version() {
+  local file="$1" tmp
+  [ -f "$file" ] || return 0
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  awk -v v="$2" '
+    /^[[:space:]]*mysql_variables[[:space:]]*=/ { inmysql = 1 }
+    inmysql && /^[[:space:]]*server_version[[:space:]]*=/ { sub(/=.*/, "=\"" v "\"") }
+    inmysql && /^[[:space:]]*\}/ { inmysql = 0 }
+    { print }' "$file" > "$tmp" || { rm -f "$tmp"; return 1; }
+  cat "$tmp" > "$file" && rm -f "$tmp"
+}
+
+# sync_proxysql_mysql_version: ProxySQL announces the version of the MySQL server(s) in
+# data-source.yaml, through proxysql_admin (defined by the caller) and in /etc/proxysql.cnf.
+# Nothing to do without a MySQL entry. With servers of different versions, the first one's is used
+# and the difference is shown.
+sync_proxysql_mysql_version() {
+  local targets h p x v="" from=""
+  targets="$(mysql_targets "$dir/$DATA_SOURCE_FILE")"
+  [ -n "$targets" ] || return 0
+  while read -r h p; do
+    [ -n "$h" ] || continue
+    x="$(mysql_handshake_version "$h" "${p:-3306}")"
+    if [ -z "$x" ]; then
+      echo -e "${YELLOW}WARNING: could not read the MySQL version from $h:${p:-3306}.${NC}"
+    elif [ -z "$v" ]; then
+      v="$x" from="$h"
+    elif [ "$x" != "$v" ]; then
+      echo -e "${YELLOW}WARNING: MySQL on $h is $x but $from is $v; ProxySQL announces one version ($v).${NC}"
+    fi
+  done <<< "$targets"
+  if [ -z "$v" ]; then
+    echo -e "${RED}WARNING: ProxySQL keeps announcing MySQL 5.5.30, so DBeaver and other Java clients fail with \"Unknown system variable 'query_cache_size'\". Set it to your MySQL version on ProxySQL's admin interface: UPDATE global_variables SET variable_value='<version>' WHERE variable_name='mysql-server_version'; LOAD MYSQL VARIABLES TO RUNTIME; SAVE MYSQL VARIABLES TO DISK;${NC}"
+    return 0
+  fi
+  printf "UPDATE global_variables SET variable_value='%s' WHERE variable_name='mysql-server_version';\nLOAD MYSQL VARIABLES TO RUNTIME;\nSAVE MYSQL VARIABLES TO DISK;\n" "$v" \
+    | proxysql_admin >/dev/null \
+    || { echo -e "${RED}WARNING: could not set ProxySQL's MySQL version to $v.${NC}"; return 0; }
+  proxysql_cnf_mysql_version "${PROXYSQL_CNF:-/etc/proxysql.cnf}" "$v" \
+    || echo -e "${YELLOW}WARNING: could not write server_version to /etc/proxysql.cnf (the running ProxySQL has it).${NC}"
+  print_status "ProxySQL announces MySQL $v to clients (the version of $from)."
+}
+
+# sync_proxysql_mysql_version_now: the same after add or modify, when ProxySQL runs on this machine,
+# signed in to its admin interface with db.env's login.
+sync_proxysql_mysql_version_now() {
+  [ -n "$(mysql_targets "$dir/$DATA_SOURCE_FILE")" ] || return 0
+  systemctl is-active --quiet proxysql || return 0
+  if [ -f "$env_file" ]; then set -a; source "$env_file"; set +a; fi
+  if [ -z "${PROXYSQL_ADMIN_USER:-}" ] || [ -z "${PROXYSQL_ADMIN_PASSWORD:-}" ]; then
+    echo -e "${YELLOW}WARNING: db.env has no ProxySQL admin login; ProxySQL's MySQL version was not checked.${NC}"
+    return 0
+  fi
+  proxysql_admin() { MYSQL_PWD="$PROXYSQL_ADMIN_PASSWORD" mysql -u "$PROXYSQL_ADMIN_USER" -h 127.0.0.1 -P 6032 --ssl-mode=DISABLED -N "$@"; }
+  sync_proxysql_mysql_version
+}
+
+# CALLER TOKEN URL. ProxySQL sends its caller credential only over https://, or plain http:// to
+# this machine itself: it refuses to send connection tokens unencrypted across a network, and says
+# so only in its journal ("caller credential not used: token_url is plain http:// to another
+# machine"). It does not know that the machine's own address is local, so on an on-prem monolith
+# the token URL must be authnull-service's loopback port, as the auth URL is authn-service's.
+LOCAL_TOKEN_URL="http://127.0.0.1:8080/api/v1/database/proxy/token"
+
+# url_is_loopback URL: whether URL's host is this machine by name (127.x, localhost, [::1]).
+url_is_loopback() {
+  local host="${1#*://}"
+  host="${host%%/*}"
+  if [[ "$host" == \[* ]]; then host="${host%%]*}]"; else host="${host%%:*}"; fi
+  [[ "$host" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ || "$host" == "localhost" || "$host" == "[::1]" ]]
+}
+
 # finish_install HAS_DATABASES PROXYSQL_INSTALLED: the end of an install says what is true. Success
 # only when what should run is running; otherwise what is wrong and what to do, exit 1. With no
 # database yet the agent is not running by design: say how to add one.
@@ -132,7 +234,8 @@ read_db_env() {
 }
 
 # authnull_caller_lines: the [authnull] lines for ProxySQL's own credential to authn-service
-# (DB-MFA-HARDENING S3), from PROXY_CLIENT_ID / PROXY_CLIENT_SECRET in db.env and the API host.
+# (DB-MFA-HARDENING S3), from PROXY_CLIENT_ID / PROXY_CLIENT_SECRET in db.env and TOKEN_URL (see
+# CALLER TOKEN URL; the API host's when unset).
 # Prints nothing, and says why on stderr, when db.env has no credential or a malformed one:
 # ProxySQL then calls authn-service without one, which works only until authn-service is set to
 # require caller credentials (AUTHN_REQUIRE_CALLER_AUTH). The secret is never echoed.
@@ -146,7 +249,7 @@ authnull_caller_lines() {
     return 0
   fi
   printf '    client_id = "%s"\n    client_secret = "%s"\n    token_url = "%s"\n' \
-    "$PROXY_CLIENT_ID" "$PROXY_CLIENT_SECRET" "${API%/}/api/v1/database/proxy/token"
+    "$PROXY_CLIENT_ID" "$PROXY_CLIENT_SECRET" "${TOKEN_URL:-${API%/}/api/v1/database/proxy/token}"
 }
 
 # proxy_source_ip HOST: the address this machine -- the proxy -- uses to reach HOST, which is
@@ -875,6 +978,26 @@ if [ "$local_probe_code" = "200" ]; then
     API_URL="$LOCAL_API_URL"
 fi
 
+# The caller token comes from the same place (see CALLER TOKEN URL): authnull-service's loopback
+# port when authn-service is local and that port answers (an empty POST is refused 400 or 401,
+# which proves the route; nothing, 404 or 5xx does not), otherwise the API host.
+TOKEN_URL="${API%/}/api/v1/database/proxy/token"
+if [ "$API_URL" = "$LOCAL_API_URL" ]; then
+    token_probe_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' -d '{}' "$LOCAL_TOKEN_URL" 2>/dev/null)"
+    case "${token_probe_code:-000}" in
+        000|404|5*)
+            echo -e "${YELLOW}WARNING: authn-service is on this machine but $LOCAL_TOKEN_URL answered ${token_probe_code:-nothing}; ProxySQL will fetch its caller token from $TOKEN_URL.${NC}"
+            ;;
+        *)
+            print_status "ProxySQL will fetch its caller token on this machine: $LOCAL_TOKEN_URL"
+            TOKEN_URL="$LOCAL_TOKEN_URL"
+            ;;
+    esac
+fi
+if [ -n "${PROXY_CLIENT_ID:-}" ] && [[ "$TOKEN_URL" == http://* ]] && ! url_is_loopback "$TOKEN_URL"; then
+    echo -e "${RED}WARNING: ProxySQL will NOT send its caller credential: $TOKEN_URL is plain http:// to another machine, and ProxySQL refuses to send connection tokens unencrypted. Database logins then work only while authn-service has AUTHN_REQUIRE_CALLER_AUTH=false. To fix it, give API an https:// address and run the install again; or, on a network you trust, add  allow_insecure_http = true  to the authnull section of /etc/proxysql.cnf and restart proxysql.${NC}"
+fi
+
 print_status "Verifying API host is reachable: $API_URL"
 # A REACHABLE HOST IS NOT A WORKING ENDPOINT.
 #
@@ -990,6 +1113,7 @@ killall proxysql 2>/dev/null || true
 
 # Start ProxySQL service
 print_status "Starting ProxySQL service..."
+proxysql_started_at="$(date '+%Y-%m-%d %H:%M:%S')"
 systemctl restart proxysql || print_error "Failed to restart proxysql service."
 
 # Enable ProxySQL to start on boot
@@ -1027,6 +1151,27 @@ proxysql_admin() { MYSQL_PWD="$admin_pass" mysql -u "$admin_user" -h 127.0.0.1 -
 print_status "Setting ProxySQL's Postgres authentication to clear text, and its health check off..."
 proxysql_pgsql_settings_sql | proxysql_admin \
     || print_error "Failed to apply the Postgres settings to ProxySQL."
+
+# Before the admin login changes below: proxysql_admin signs in with the login found above.
+sync_proxysql_mysql_version
+
+# Whether ProxySQL will present its caller credential, as it said on starting (see CALLER TOKEN
+# URL). It is logged a few seconds after the start; older builds say nothing, and nothing is shown.
+caller_line=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    caller_line="$(journalctl -u proxysql --since "$proxysql_started_at" --no-pager 2>/dev/null | grep -m 1 -F '[authnull] caller credential')"
+    [ -n "$caller_line" ] && break
+    sleep 1
+done
+case "$caller_line" in
+    *"not used"*)
+        echo -e "${RED}WARNING: ProxySQL will NOT present its caller credential: ${caller_line#*caller credential not used: }${NC}"
+        echo -e "${RED}Keep AUTHN_REQUIRE_CALLER_AUTH=false on authn-service until this is fixed, or every database login is refused.${NC}"
+        ;;
+    *"tokens from"*)
+        print_status "ProxySQL presents its caller credential (${caller_line#*caller credential }). authn-service can require it (AUTHN_REQUIRE_CALLER_AUTH=true)."
+        ;;
+esac
 
 if [ -n "${PROXYSQL_ADMIN_USER:-}" ] && proxysql_admin_secret_ok "${PROXYSQL_ADMIN_PASSWORD:-}"; then
     print_status "Applying ProxySQL's admin login and 127.0.0.1-only admin interfaces..."
@@ -1072,6 +1217,7 @@ elif [ "$ACTION" = "add" ]; then
     cd "$dir" 
     fi
     add_database
+    sync_proxysql_mysql_version_now
     # Restart agent to apply changes
     echo -e "${GREEN}=> Restarting agent service to apply new configuration...${NC}${NORMAL}"
     restart_agent_checked
@@ -1098,6 +1244,7 @@ elif [ "$ACTION" = "modify" ]; then
     cd "$dir"  
     fi
     modify_database
+    sync_proxysql_mysql_version_now
     # Restart agent to apply changes
     echo -e "${GREEN}=> Restarting agent service to apply changes...${NC}${NORMAL}"
     restart_agent_checked
