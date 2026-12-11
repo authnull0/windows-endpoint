@@ -31,6 +31,16 @@ want='    client_id = "dpc-2-0a1b2c3d4e5f60718293a4b5c6d7e8f9"
 [ "$out" = "$want" ] || fail "credential lines: [$out]"
 [ -z "$err" ] || fail "unexpected warning: $err"
 
+# 1b. TOKEN_URL, when the installer chose one (authnull-service on this machine), wins over the
+#     API host: ProxySQL sends the credential only over https or to loopback.
+out="$(TOKEN_URL="http://127.0.0.1:8080/api/v1/database/proxy/token" PROXY_CLIENT_ID="dpc-2-abc" \
+  PROXY_CLIENT_SECRET="$secret" API="http://10.0.0.6" bash -c "$fn"'
+authnull_caller_lines' 2>/dev/null)"
+case "$out" in
+  *'token_url = "http://127.0.0.1:8080/api/v1/database/proxy/token"'*) ;;
+  *) fail "TOKEN_URL not used: [$out]" ;;
+esac
+
 # 2. No credential (an older console's db.env): nothing written, and a warning that says so.
 run "" "" "https://h"
 [ -z "$out" ] || fail "lines written without a credential: [$out]"
