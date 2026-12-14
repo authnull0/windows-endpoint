@@ -91,8 +91,10 @@ allow_deduplication_window_ms: 15000
 
 # One-push-per-sign-in window (ms). A single interactive/RDP sign-in fires several auth events
 # with different source identities (NTLM source IP, event-log workstation name) and protocols
-# (Kerberos, NTLM, Netlogon). The first verdict for a user is reused for all of them within this
-# window, so the user is prompted once per sign-in instead of several times. Default 20000 (20s).
+# (Kerberos, NTLM, Netlogon). The user's MFA approval (or a deny) is reused for all of them within
+# this window, so the user is prompted once per sign-in instead of several times. Default 20000 (20s).
+# Only an approval or a deny is reused -- never an allow without MFA -- never longer than the
+# policy's own MFA window, and never from one IP address to another (two machines = two sign-ins).
 signin_dedup_window_ms: 20000
 
 # What to do if Authnull cannot be reached: "deny" refuses the sign-in, "allow" lets it in
