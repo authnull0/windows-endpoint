@@ -34,20 +34,50 @@ if (-not (Test-Path $sensorYml)) {
 Copy-Item $sensorYml "$configDir\sensor.yml" -Force
 Write-Host "    Config written to $configDir\sensor.yml" -ForegroundColor Green
 
+# Stop a running sensor first: Windows will not overwrite the exe (or WinDivert) while the
+# service has them open, and a reinstall would silently keep the old build.
+$existing = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($existing -and $existing.Status -ne 'Stopped') {
+    Write-Host "    Stopping the running sensor..." -ForegroundColor Yellow
+    Stop-Service -Name $svcName -Force
+    $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    Start-Sleep -Seconds 2
+}
+
+# Download to a temp file, then replace: a failed download never leaves a half-written binary.
+function Get-Release([string]$url, [string]$dest) {
+    $tmp = "$dest.download"
+    Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
+    Move-Item -Path $tmp -Destination $dest -Force
+}
+
 Write-Host "[3/7] Downloading AuthnullDCSensor binary..." -ForegroundColor Cyan
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Invoke-WebRequest -Uri $binaryUrl -OutFile $exePath -UseBasicParsing
-Write-Host "    Binary saved to $exePath" -ForegroundColor Green
+Get-Release $binaryUrl $exePath
+Write-Host "    Binary saved to $exePath (SHA256 $((Get-FileHash $exePath -Algorithm SHA256).Hash))" -ForegroundColor Green
 
 Write-Host "    Downloading WinDivert drivers..." -ForegroundColor Cyan
-Invoke-WebRequest -Uri $winDivertDllUrl -OutFile "$installDir\WinDivert.dll"   -UseBasicParsing
-Invoke-WebRequest -Uri $winDivertSysUrl -OutFile "$installDir\WinDivert64.sys" -UseBasicParsing
+Get-Release $winDivertDllUrl "$installDir\WinDivert.dll"
+Get-Release $winDivertSysUrl "$installDir\WinDivert64.sys"
 Write-Host "    WinDivert drivers saved to $installDir" -ForegroundColor Green
 
 Write-Host "[4/7] Installing AuthnullSSP DLL..." -ForegroundColor Cyan
 $sspDest = "$env:SystemRoot\System32\AuthnullSSP.dll"
-Invoke-WebRequest -Uri $sspDllUrl -OutFile $sspDest -UseBasicParsing
-Write-Host "    AuthnullSSP.dll copied to $sspDest" -ForegroundColor Green
+# LSASS keeps the SSP loaded until a reboot, so an installed copy cannot be replaced while
+# Windows runs. Same file: nothing to do. Different: keep the old one and say a reboot is due.
+$sspTmp = "$env:TEMP\AuthnullSSP.dll.download"
+Invoke-WebRequest -Uri $sspDllUrl -OutFile $sspTmp -UseBasicParsing
+if ((Test-Path $sspDest) -and ((Get-FileHash $sspDest).Hash -eq (Get-FileHash $sspTmp).Hash)) {
+    Remove-Item $sspTmp -Force
+    Write-Host "    AuthnullSSP.dll is already current." -ForegroundColor Green
+} else {
+    try {
+        Move-Item -Path $sspTmp -Destination $sspDest -Force
+        Write-Host "    AuthnullSSP.dll copied to $sspDest" -ForegroundColor Green
+    } catch {
+        Write-Warning "AuthnullSSP.dll is in use by LSASS and was not replaced. Reboot, then run this script again to update it. The new copy is at $sspTmp"
+    }
+}
 
 # Register AuthnullSSP as an LSA Security Package
 $lsaKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
