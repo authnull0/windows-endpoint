@@ -31,7 +31,10 @@ $sensorYml = Join-Path $PSScriptRoot "sensor.yml"
 if (-not (Test-Path $sensorYml)) {
     Write-Error "sensor.yml not found at $sensorYml`nDownload it from the Authnull dashboard and place it in the same folder as this script."
 }
-Copy-Item $sensorYml "$configDir\sensor.yml" -Force
+# Run from the config folder itself (a reinstall), the config is already in place.
+if ((Resolve-Path $sensorYml).Path -ne (Join-Path $configDir "sensor.yml")) {
+    Copy-Item $sensorYml "$configDir\sensor.yml" -Force
+}
 Write-Host "    Config written to $configDir\sensor.yml" -ForegroundColor Green
 
 # Stop a running sensor first: Windows will not overwrite the exe (or WinDivert) while the
@@ -45,10 +48,23 @@ if ($existing -and $existing.Status -ne 'Stopped') {
 }
 
 # Download to a temp file, then replace: a failed download never leaves a half-written binary.
-function Get-Release([string]$url, [string]$dest) {
+# An unchanged file is left alone. A file Windows keeps loaded (the WinDivert driver stays
+# loaded after the sensor stops) cannot be replaced until a reboot: with -InUseOk that is a
+# warning, not a failed install.
+function Get-Release([string]$url, [string]$dest, [switch]$InUseOk) {
     $tmp = "$dest.download"
     Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
-    Move-Item -Path $tmp -Destination $dest -Force
+    if ((Test-Path $dest) -and ((Get-FileHash $dest).Hash -eq (Get-FileHash $tmp).Hash)) {
+        Remove-Item $tmp -Force
+        return
+    }
+    try {
+        Move-Item -Path $tmp -Destination $dest -Force
+    } catch {
+        if (-not $InUseOk) { throw }
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        Write-Warning "$dest is in use and was not replaced. Reboot, then run this script again to update it."
+    }
 }
 
 Write-Host "[3/7] Downloading AuthnullDCSensor binary..." -ForegroundColor Cyan
@@ -57,8 +73,8 @@ Get-Release $binaryUrl $exePath
 Write-Host "    Binary saved to $exePath (SHA256 $((Get-FileHash $exePath -Algorithm SHA256).Hash))" -ForegroundColor Green
 
 Write-Host "    Downloading WinDivert drivers..." -ForegroundColor Cyan
-Get-Release $winDivertDllUrl "$installDir\WinDivert.dll"
-Get-Release $winDivertSysUrl "$installDir\WinDivert64.sys"
+Get-Release $winDivertDllUrl "$installDir\WinDivert.dll" -InUseOk
+Get-Release $winDivertSysUrl "$installDir\WinDivert64.sys" -InUseOk
 Write-Host "    WinDivert drivers saved to $installDir" -ForegroundColor Green
 
 Write-Host "[4/7] Installing AuthnullSSP DLL..." -ForegroundColor Cyan
