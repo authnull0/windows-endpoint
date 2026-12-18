@@ -42,6 +42,26 @@ say()  { printf '  %s\n' "$*"; }
 
 have_systemd() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
 
+# Makes a directory (traverse) or file (read) usable by the service account, without loosening it for
+# anyone else: a root-group one gets group ${SVC_USER}; one shared with another group (the RADIUS
+# bridge's freerad) keeps it and gains an ACL entry for ${SVC_USER}. A config written by hand as root
+# before installing (root:root 0600 under a root-only directory) used to be kept as it was, and the
+# service crash-looped on "permission denied".
+grant_service_access() {
+	local path="$1" test_op mode
+	if [ -d "$path" ]; then test_op=-x; mode=0750; else test_op=-r; mode=0640; fi
+	command -v runuser >/dev/null 2>&1 || return 0
+	runuser -u "$SVC_USER" -- test "$test_op" "$path" && return 0
+	if [ "$(stat -c %G "$path")" = root ]; then
+		chgrp "$SVC_USER" "$path" && chmod "$mode" "$path"
+	elif command -v setfacl >/dev/null 2>&1; then
+		if [ -d "$path" ]; then setfacl -m "u:${SVC_USER}:rx" "$path"; else setfacl -m "u:${SVC_USER}:r" "$path"; fi
+	fi
+	runuser -u "$SVC_USER" -- test "$test_op" "$path" ||
+		die "${SVC_USER} cannot $([ -d "$path" ] && echo open || echo read) ${path} (group $(stat -c %G "$path")): give it access (setfacl -m u:${SVC_USER}:r... from the acl package) and run this again"
+	ok "access            ${path} for ${SVC_USER}"
+}
+
 # Ports 1812/1813 UDP and 49 TCP free, systemd present. Changes nothing.
 preflight() {
 	local bad=0 out p proto port
@@ -228,11 +248,11 @@ main() {
 		warn "no app.env given and none installed: write ${ENV_FILE} from app.env.example"
 	fi
 
-	# The service account must be able to read what it was given.
-	if command -v runuser >/dev/null 2>&1 && [ -f "$ENV_FILE" ] &&
-		! runuser -u "$SVC_USER" -- test -r "$ENV_FILE"; then
-		warn "${SVC_USER} cannot read ${ENV_FILE}: check ${CONF_DIR} and the file are group ${SVC_USER} (a directory shared with the RADIUS bridge is group freerad)"
-	fi
+	# The service account must be able to read what it was given -- also a directory and files that
+	# were there before this ran (kept as they are otherwise).
+	grant_service_access "$CONF_DIR"
+	[ -f "$ENV_FILE" ] && grant_service_access "$ENV_FILE"
+	[ -f "$CFG_FILE" ] && grant_service_access "$CFG_FILE"
 
 	# A console-managed server reaches authnull-service at HEARTBEAT_URL minus its path; with an https
 	# API_BASE_URL there is no default, so without it the server never turns Active nor gets its devices.
