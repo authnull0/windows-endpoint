@@ -6,7 +6,9 @@
 # Installer for authnull-aaa, AuthNull's RADIUS + TACACS+ server. Runs on the host that will
 # take your network devices' logins.
 #
-#   curl -fsSL https://github.com/authnull0/windows-endpoint/raw/radius/agent/aaa-server/install.sh | sudo bash -s -- ./app.env
+#   curl -fsSL https://github.com/authnull0/windows-endpoint/raw/radius/agent/aaa-server/install.sh -o install.sh
+#   sudo bash install.sh                  asks you to paste the console's app.env (no file to copy)
+#   sudo bash install.sh ./app.env        or install from a file
 #   sudo bash install.sh --check          preflight only, changes nothing
 #
 # Read it before running it -- it runs as root.
@@ -60,6 +62,44 @@ grant_service_access() {
 	runuser -u "$SVC_USER" -- test "$test_op" "$path" ||
 		die "${SVC_USER} cannot $([ -d "$path" ] && echo open || echo read) ${path} (group $(stat -c %G "$path")): give it access (setfacl -m u:${SVC_USER}:r... from the acl package) and run this again"
 	ok "access            ${path} for ${SVC_USER}"
+}
+
+# The keys an app.env from the console must have a value for.
+readonly REQUIRED_KEYS="API_BASE_URL ORG_ID TENANT_ID SERVER_TOKEN"
+
+# Prints the first required key file $1 has no value for; nothing when all are there.
+missing_key() {
+	local k
+	for k in $REQUIRED_KEYS; do
+		tr -d '\r' < "$1" | grep -Eq "^${k}=[^[:space:]]+" || { echo "$k"; return; }
+	done
+}
+
+# Reads an app.env pasted into the terminal (stdin) into file $1. A paste arrives all at once, so
+# the input ends once nothing more has come for PASTE_IDLE_SEC and every required key is in; a
+# pause before that keeps waiting. Ctrl+D ends it too. With $2=1, an empty first line means
+# "keep the installed app.env": returns 1 with nothing read.
+read_pasted_env() {
+	local out="$1" keep_ok="${2:-0}" line rc first=1
+	: > "$out"
+	while :; do
+		line=""
+		# "&& rc=0 || rc=$?": a failed read must not end the script under set -e.
+		if [ "$first" -eq 1 ]; then
+			IFS= read -r line && rc=0 || rc=$?
+		else
+			IFS= read -r -t "${PASTE_IDLE_SEC:-2}" line && rc=0 || rc=$?
+		fi
+		if [ "$first" -eq 1 ] && [ "$rc" -eq 0 ] && [ -z "${line//[[:space:]]/}" ] && [ "$keep_ok" -eq 1 ]; then
+			return 1
+		fi
+		first=0
+		if [ -n "$line" ] || [ "$rc" -eq 0 ]; then printf '%s\n' "$line" >> "$out"; fi
+		if [ "$rc" -eq 0 ]; then continue; fi
+		# Timed out (status > 128) part-way through: the paste is not complete yet.
+		if [ "$rc" -gt 128 ] && [ -n "$(missing_key "$out")" ]; then continue; fi
+		return 0
+	done
 }
 
 # Ports 1812/1813 UDP and 49 TCP free, systemd present. Changes nothing.
@@ -123,15 +163,166 @@ EOF
 	ok "installed         ${LOGROTATE_FILE} (daily, 14 kept)"
 }
 
+readonly FW_SCRIPT="/usr/local/sbin/authnull-aaa-firewall"
+readonly FW_UNIT="/etc/systemd/system/authnull-aaa-firewall"
+
+# The firewall sync (FW_SCRIPT): lets each device through ufw, so nothing has to be opened by hand
+# when a device is added in the console. Written here, not downloaded: no new file to publish.
+write_firewall_script() {
+	cat > "$1" <<'SCRIPT'
+#!/usr/bin/env bash
+# Installed by the authnull-aaa installer. Keeps ufw in step with this AAA server's devices: a device
+# with a RADIUS secret may reach RADIUS (1812-1813/udp), one with a TACACS+ key TACACS+ (49/tcp); a
+# device that is gone, or no longer has that secret, loses it. Only rules this script added (listed
+# in STATE as "ADDRESS radius|tacacs") are touched. Nothing happens while ufw is off.
+set -euo pipefail
+readonly CONSOLE=/var/lib/authnull-aaa/console-devices.json
+readonly CFG=/etc/authnull/aaa.yml
+readonly STATE=/var/lib/authnull-aaa-firewall/allowed
+
+command -v ufw >/dev/null 2>&1 || exit 0
+ufw status 2>/dev/null | grep -q '^Status: active' || exit 0
+
+# "ADDRESS radius" / "ADDRESS tacacs" for each device: from the console (console-devices.json, whose
+# clients list address before their secrets) and aaa.yml's clients.
+services() {
+	if [ -r "$CONSOLE" ]; then
+		{ grep -oE '"(address|radius_secret|tacacs_key)"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' "$CONSOLE" || true; } |
+			awk '{ k = substr($0, 2); sub(/".*/, "", k); v = $0; sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/"$/, "", v) }
+				k == "address" { a = v } k == "radius_secret" && v != "" { print a " radius" } k == "tacacs_key" && v != "" { print a " tacacs" }'
+	fi
+	if [ -r "$CFG" ]; then
+		awk 'function flush() { if (a != "") { if (r) print a " radius"; if (t) print a " tacacs" } a = ""; r = t = 0 }
+			function set(v) { sub(/^[^:]*:[[:space:]]*/, "", v); return v !~ /^((""|\047\047)[[:space:]]*)?(#.*)?$/ }
+			/^clients:/ { c = 1; next } /^[^[:space:]#]/ { if (c) flush(); c = 0 }
+			!c { next }
+			/^[[:space:]]*-([[:space:]]|$)/ { flush(); sub(/-/, " ") }
+			/^[[:space:]]*address:/ { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]*#.*/, "", v); gsub(/["\047]/, "", v); a = v }
+			/^[[:space:]]*radius_secret:/ { r = set($0) } /^[[:space:]]*tacacs_key:/ { t = set($0) }
+			END { flush() }' "$CFG"
+	fi
+}
+# Only an IPv4 or IPv6 address or CIDR and a known service, so nothing else ever reaches ufw. A bare
+# address (STATE from an older installer) had both rules.
+valid() {
+	awk 'NF == 1 { print $1 " radius"; print $1 " tacacs"; next } { print }' |
+		grep -E '^(([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?|[0-9a-fA-F]*:[0-9a-fA-F:]*(/[0-9]{1,3})?) (radius|tacacs)$' || true
+}
+
+# rule allow|delete "ADDRESS SERVICE"
+rule() {
+	local verb=(allow) addr="${2% *}"
+	[ "$1" = delete ] && verb=(delete allow)
+	case "${2#* }" in
+	radius) ufw "${verb[@]}" from "$addr" to any port 1812:1813 proto udp >/dev/null ;;
+	tacacs) ufw "${verb[@]}" from "$addr" to any port 49 proto tcp >/dev/null ;;
+	esac
+}
+port() { [ "${1#* }" = radius ] && echo "${1% *} on 1812-1813/udp (RADIUS)" || echo "${1% *} on 49/tcp (TACACS+)"; }
+has() { local x="$1" y; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+
+mkdir -p -m 0700 "${STATE%/*}"
+mapfile -t want < <(services | valid | sort -u)
+mapfile -t had < <([ -r "$STATE" ] && valid < "$STATE" | sort -u)
+keep=()
+for a in "${had[@]}"; do
+	if has "$a" "${want[@]}"; then keep+=("$a")
+	elif rule delete "$a"; then echo "removed $(port "$a") (no longer needed)"
+	else keep+=("$a"); echo "could not remove $(port "$a"); trying again next time" >&2
+	fi
+done
+for a in "${want[@]}"; do
+	has "$a" "${had[@]}" && continue
+	if rule allow "$a"; then keep+=("$a"); echo "allowed $(port "$a")"
+	else echo "could not allow $(port "$a"); trying again next time" >&2
+	fi
+done
+printf '%s\n' "${keep[@]}" > "${STATE}.tmp"
+mv "${STATE}.tmp" "$STATE"
+SCRIPT
+}
+
+# Runs the firewall sync whenever the devices change (path unit), hourly (a ufw switched on later),
+# and now.
+install_firewall_sync() {
+	write_firewall_script "${TMP}/firewall"
+	install -m 0755 -o root -g root "${TMP}/firewall" "$FW_SCRIPT"
+	cat > "${FW_UNIT}.service" <<EOF
+[Unit]
+Description=Let the AuthNull AAA server's devices through ufw
+
+[Service]
+Type=oneshot
+ExecStart=${FW_SCRIPT}
+EOF
+	cat > "${FW_UNIT}.path" <<EOF
+[Unit]
+Description=Let a device added in AuthNull through ufw as soon as it arrives
+
+[Path]
+PathChanged=${STATE_DIR}/console-devices.json
+PathChanged=${CFG_FILE}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	cat > "${FW_UNIT}.timer" <<EOF
+[Unit]
+Description=Check ufw against the AuthNull AAA server's devices every hour
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+	chmod 0644 "${FW_UNIT}.service" "${FW_UNIT}.path" "${FW_UNIT}.timer"
+	systemctl daemon-reload
+	if systemctl enable --now authnull-aaa-firewall.path authnull-aaa-firewall.timer >/dev/null 2>&1; then
+		ok "enabled           firewall sync (ufw follows your devices)"
+	else
+		warn "could not enable the firewall sync: open 1812-1813/udp and 49/tcp to each device by hand"
+	fi
+	if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+		systemctl start authnull-aaa-firewall.service || warn "firewall sync failed: journalctl -u authnull-aaa-firewall"
+	fi
+}
+
 main() {
 	if [ "${1:-}" = "--check" ]; then
 		if preflight; then ok "preflight passed"; exit 0; fi
 		warn "preflight found problems"; exit 1
 	fi
-	[ "$(id -u)" -eq 0 ] || die "must run as root: ... | sudo bash -s -- ./app.env"
+	[ "$(id -u)" -eq 0 ] || die "must run as root: sudo bash install.sh"
 
 	# Checked before anything is downloaded, so a wrong path fails with nothing changed.
 	local env_src="${1:-}"
+	# No file given, and someone at the terminal: they paste the console's app.env instead of
+	# copying the file to this machine. Read from /dev/tty, as stdin may be this script (curl | bash).
+	if [ -z "$env_src" ] && { : < /dev/tty; } 2>/dev/null; then
+		PASTED_ENV="$(mktemp)"
+		chmod 0600 "$PASTED_ENV"
+		trap 'rm -f "$PASTED_ENV"' EXIT
+		local keep=0
+		[ -f "$ENV_FILE" ] && keep=1
+		echo
+		say "Paste the app.env from the AuthNull console (RADIUS Servers > your server > Copy app.env),"
+		if [ "$keep" -eq 1 ]; then
+			say "then press Enter. Or press Enter now to keep the installed ${ENV_FILE}."
+		else
+			say "then press Enter."
+		fi
+		if read_pasted_env "$PASTED_ENV" "$keep" < /dev/tty; then
+			local missing
+			missing="$(missing_key "$PASTED_ENV")"
+			[ -z "$missing" ] || die "the pasted text has no value for ${missing}: copy the whole app.env from the console and run this again"
+			env_src="$PASTED_ENV"
+			ok "app.env pasted    ($(grep -c '=' "$PASTED_ENV") settings)"
+		else
+			say "keeping ${ENV_FILE}"
+		fi
+	fi
 	if [ -n "$env_src" ]; then
 		[ -f "$env_src" ] || die "app.env not found: ${env_src} -- write it from app.env.example"
 		local k
@@ -160,7 +351,7 @@ main() {
 	local binary="authnull-aaa-linux-${arch}"
 
 	TMP="$(mktemp -d)"
-	trap 'rm -rf "$TMP"' EXIT
+	trap 'rm -rf "$TMP" ${PASTED_ENV:+"$PASTED_ENV"}' EXIT
 
 	echo
 	say "AuthNull AAA server"
@@ -277,6 +468,7 @@ main() {
 		install -m 0644 -o root -g root "${TMP}/authnull-aaa.service" "$UNIT_FILE"
 		systemctl daemon-reload
 		if systemctl enable authnull-aaa >/dev/null 2>&1; then ok "enabled           authnull-aaa"; else warn "could not enable authnull-aaa"; fi
+		install_firewall_sync
 		if [ "$ready" -eq 1 ]; then
 			systemctl restart authnull-aaa || die "authnull-aaa did not start: journalctl -u authnull-aaa"
 			sleep 2
@@ -303,4 +495,5 @@ main() {
 	say "Log: ${LOG_DIR}/aaa.log, and journalctl -u authnull-aaa"
 }
 
-main "$@"
+# AAA_INSTALL_SOURCE_ONLY=1: load the functions without running (test/paste_env_test.sh).
+[ "${AAA_INSTALL_SOURCE_ONLY:-}" = 1 ] || main "$@"
