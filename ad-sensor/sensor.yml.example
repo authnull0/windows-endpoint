@@ -26,6 +26,13 @@ sensor_token_url: ""
 sensor_client_id: ""
 sensor_client_secret: ""
 
+# ── Group Policy ──────────────────────────────────────────────────
+# Read this domain's Group Policy (who may sign in where, local administrators,
+# password policy) for AuthNull's access map. Read only. Needs the sensor credential.
+group_policy_read_enabled: true
+group_policy_poll_minutes: 5          # check GPO versions and links for a change
+group_policy_full_read_minutes: 60    # a full read at least this often
+
 # ── AD Sync ────────────────────────────────────────────────────────────────────
 ad_sync_enabled: true
 
